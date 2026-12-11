@@ -41,6 +41,12 @@ from app.crm import (
 
 logger = logging.getLogger("nea.crm.brains")
 
+# vocerocrm-cloud 243: lo más que se espera a una fuente de consulta.
+TIEMPO_DE_FUENTE = 5.0
+# vocerocrm-cloud 248 — Mandar un PDF sube el archivo a Meta antes de enviarlo:
+# más que una búsqueda, menos que dejar al cliente esperando sin fin.
+TIEMPO_DE_DOCUMENTO = 30.0
+
 # vocerocrm-cloud 237: el CRM sabe rechazar la respuesta de un turno que el
 # cliente dejó atrás (escribió otra vez mientras Nea pensaba). Lo anuncia en
 # `capabilities` de cada despacho; solo entonces Nea pide callar con
@@ -64,6 +70,8 @@ RUTAS = {
     "/api/bot/typing": "/api/brains/typing",
     "/api/bot/availability": "/api/brains/agenda/slots",
     "/api/bot/bookings": "/api/brains/agenda/book",
+    # 038 del raíz, en Cloud desde el 3-dic (CTI): mover al lead de etapa.
+    "/api/bot/stage": "/api/brains/stage",
 }
 
 # Las rutas con un identificador al final no pueden vivir en ``RUTAS``: el
@@ -148,6 +156,55 @@ class BrainsCrmClient(CrmClient):
         if not response.is_success:
             raise CrmConflict("followup_not_allowed")
         return response.json()
+
+    async def buscar_en_fuente(self, conversation_id: str, source_id: str, query: str) -> dict[str, Any]:
+        """vocerocrm-cloud 243 — `POST /api/brains/fuentes/buscar` (solo lectura).
+
+        Con su propio tiempo máximo: una fuente lenta no puede dejar al
+        cliente esperando 15 s. Cualquier fallo es `CrmError` y el turno lo
+        trata como «la fuente no respondió».
+        """
+        response = await self._request(
+            "POST",
+            "/api/brains/fuentes/buscar",
+            json={"conversationId": conversation_id, "sourceId": source_id, "query": query},
+            timeout=TIEMPO_DE_FUENTE,
+        )
+        if response.status_code != 200:
+            raise CrmError(f"fuente {source_id}: HTTP {response.status_code}")
+        return _payload(response)
+
+    async def enviar_documento(
+        self, conversation_id: str, document_id: str, reenviar: bool = False
+    ) -> dict[str, Any]:
+        """vocerocrm-cloud 248 — `POST /api/brains/documentos/enviar`.
+
+        El CRM manda el PDF por el canal de la conversación. Con el
+        `dispatchId` es idempotente: el reintento del mismo turno no lo manda
+        dos veces. Un 409 o 422 es una negativa con código (`ya_enviado`,
+        `limite_de_documentos`, `ai_paused`, `canal_sin_documentos`…) y viaja
+        como `CrmConflict`; lo demás es `CrmError`.
+        """
+        cuerpo: dict[str, Any] = {
+            "dispatchId": self.despacho_de(conversation_id),
+            "conversationId": conversation_id,
+            "documentId": document_id,
+        }
+        if reenviar:
+            cuerpo["reenviar"] = True
+        if self.supports_superado:
+            cuerpo["dropIfSuperseded"] = True
+        response = await self._request(
+            "POST",
+            "/api/brains/documentos/enviar",
+            json=cuerpo,
+            timeout=TIEMPO_DE_DOCUMENTO,
+        )
+        if response.status_code in (404, 409, 422):
+            raise CrmConflict(_conflict_code(response) or f"http_{response.status_code}")
+        if not response.is_success:
+            raise CrmError(f"documento {document_id}: HTTP {response.status_code}")
+        return _payload(response)
 
     async def list_bookings(self, conversation_id: str) -> list[dict[str, Any]]:
         response = await self._request("GET", "/api/brains/agenda/bookings", params={"conversationId": conversation_id})
@@ -408,9 +465,18 @@ class BrainsCrmClient(CrmClient):
         return {"slots": list(data.get("slots") or []), "query": data.get("query")}
 
     async def create_booking(
-        self, conversation_id: str, start_utc: str, reminder_consent: bool = False
+        self,
+        conversation_id: str,
+        start_utc: str,
+        reminder_consent: bool = False,
+        additional: bool = False,
     ) -> dict[str, Any]:
-        return await self._agendar("POST", conversation_id, start_utc, "bookings", reminder_consent=reminder_consent)
+        """Reserva. Con una cita ya por delante el CRM contesta `409
+        ya_tiene_cita` (con las citas y su `selectionToken`), salvo que sea una
+        cita de MÁS a propósito (`additional`)."""
+        return await self._agendar(
+            "POST", conversation_id, start_utc, "bookings", reminder_consent=reminder_consent, additional=additional
+        )
 
     async def reschedule_booking(
         self, conversation_id: str, start_utc: str, selection_token: str | None = None
@@ -418,14 +484,30 @@ class BrainsCrmClient(CrmClient):
         return await self._agendar("PATCH", conversation_id, start_utc, "reschedule", selection_token)
 
     async def _agendar(
-        self, method: str, conversation_id: str, start_utc: str, que: str, selection_token: str | None = None, reminder_consent: bool = False
+        self,
+        method: str,
+        conversation_id: str,
+        start_utc: str,
+        que: str,
+        selection_token: str | None = None,
+        reminder_consent: bool = False,
+        additional: bool = False,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {"conversationId": conversation_id, "startUtc": start_utc}
         if self.supports_agenda_v2:
-            operation_value = start_utc + (selection_token or "") + (":reminders" if reminder_consent else "")
+            # La cita adicional es OTRA operación que la reserva que chocó con
+            # la cita viva: su clave de idempotencia tiene que ser otra.
+            operation_value = (
+                start_utc
+                + (selection_token or "")
+                + (":reminders" if reminder_consent else "")
+                + (":additional" if additional else "")
+            )
             body.update(self._operation(conversation_id, method, operation_value))
             if method == "POST":
                 body["reminderConsent"] = reminder_consent
+                if additional:
+                    body["additional"] = True
             if method == "PATCH":
                 body.update(selectionToken=selection_token, confirmation=True)
         resp = await self._request(

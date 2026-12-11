@@ -6,8 +6,37 @@ Qué cambia en cada versión de Nea y qué hacer al actualizar. Cada tag
 
 ## Sin publicar
 
+### Arreglado
+
+- **«Muéveme la cita» ya no crea otra** (vocerocrm-cloud, CTI 27-nov-2026). Con la agenda v2, si el modelo llama `book_session` y el cliente ya tiene una cita por delante, el CRM contesta `409 ya_tiene_cita` con sus citas; con una sola, Nea la MUEVE al horario elegido y el modelo confirma «quedó movida». Con varias, pregunta cuál. Una cita de más solo se crea con `cita_adicional=true` (manda `additional` al CRM, con otra clave de idempotencia).
+- **Mover y cancelar sin `list_bookings` cuando hay una sola cita.** `selection_token` pasa a opcional en `reschedule_session` y `cancel_session`: sin él, Nea toma la única cita del cliente; con varias, devuelve la lista para que pregunte cuál. Cancelar sigue exigiendo `confirmation=true`.
+- **`move_stage` en cloud.** El cliente cloud manda `/api/bot/stage` a `POST /api/brains/stage`; la herramienta aparece en cuanto el CRM pone `lead.nextStages` en el contexto (vocerocrm-cloud, mismo PR).
+- **El ensayo imita la cita viva**: reservar encima de la cita del contexto da `ya_tiene_cita`, y esa cita se puede mover o cancelar en el ensayo.
+
 ### Nuevo
 
+- **El texto del anuncio entra al prompt** (vocerocrm-cloud, VikStore 1-dic-2026). Además del titular, Nea lee `adOrigen.body`: si el lead escribe algo genérico («Precios», «info»), entiende que pregunta por lo del anuncio y no lista el catálogo entero. Aplanado a una línea y acotado a 600 caracteres. Sin `body`, igual que antes.
+- **Un mensaje `unsupported` desde un anuncio se contesta saludando por el anuncio.** Meta a veces entrega así el primer mensaje de quien toca un anuncio; antes Nea le pedía repetirlo «como texto». Sin anuncio en el contexto, sigue la respuesta honesta de siempre.
+- **Primero el documento, luego el texto.** La regla del prompt y la descripción de `enviar_documento` ya no traen una frase de ejemplo para anunciar el envío («te mandé el folleto…»): el modelo la copiaba sin llamar la herramienta y el candado tenía que corregirlo (2 de 4 envíos en la prueba en vivo del 1-dic-2026). Ahora la regla pide llamar `enviar_documento` como primer paso y escribir hasta que devuelva ok. Y si el cliente pide un documento que ya está en la conversación, la regla le dice que lo reenvíe con `reenviar=true`: sin esa salida, «no lo vuelvas a mandar» chocaba con lo que pedía el cliente y el modelo decía «otra vez van los métodos de pago» sin mandarlos.
+- **No dice que mandó un archivo que no mandó** (`afirma_documento_enviado`, vocerocrm-cloud 248). Si la respuesta dice «te mandé el folleto» y en el turno no salió ningún documento, se le pide otra respuesta: que llame `enviar_documento` o que no lo afirme. Si insiste, acuse y traspaso, como la cita que no se agendó. No se dispara al hablar de un envío anterior («el folleto que te mandé», «lo tienes arriba»). Caso real: adventuresgi, 1-dic-2026.
+- **Documentos que manda el agente** (vocerocrm-cloud 248). Si el contexto
+  trae `documents` (los PDFs que el negocio subió al CRM, con «cuándo
+  mandarlo» y sus salidas próximas), el modelo tiene `enviar_documento` y el
+  prompt le pide mandar el folleto cuando el cliente pide información que
+  uno cubre. Manda por `POST /api/brains/documentos/enviar` (30 s de tope,
+  2 por turno, el mismo no se repite en el turno) ANTES del texto. Si el CRM
+  no lo mandó (`ya_enviado`, `canal_sin_documentos`, un fallo), el modelo lo
+  sabe y no puede decir que lo mandó. Sin `documents` nada cambia. El ensayo
+  no manda nada y lo anota como `document`.
+- **Fuentes de consulta** (vocerocrm-cloud 243). Si el contexto trae
+  `sources` (el catálogo, la lista de precios o las existencias que el
+  negocio subió al CRM), el modelo tiene `consultar_fuente` y el prompt le
+  pide usarla antes de contestar si tienen algo. Busca por
+  `POST /api/brains/fuentes/buscar` (5 s de tope, 3 consultas por turno) y
+  contesta solo con lo que encontró. Si no encuentra y el dueño eligió
+  «pasar al equipo», o si la fuente no responde, el traspaso se hace aunque
+  el modelo no lo llame. Sin `sources` nada cambia. El ensayo consulta de
+  verdad y lo anota como `source_lookup`.
 - **Lo que se promete se hace** (`app/candados.py`). Si la respuesta le dice
   al lead que una persona le va a escribir («le pido al equipo que te
   confirme, en un momento te escriben por aquí») y el modelo no llamó
